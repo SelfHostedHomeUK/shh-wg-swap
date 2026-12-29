@@ -1,0 +1,504 @@
+#!/bin/bash
+# wgswap - runs a WireGuard VPN gateway for chosen devices on your network.
+# Part of SHH WG Swap (Self Hosted Home).
+# Settings: /etc/wgswap.conf   Log: /var/log/wgswap.log   Schedule: /etc/cron.d/wgswap
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+INTERFACES=""
+SUBNET=""
+LAN_IF="eth0"
+MTU=1280
+PING_TARGETS="1.1.1.1 8.8.8.8"
+COOLDOWN=300        # wait after a failed failover; doubles each time, up to an hour
+REFRESH_PAUSE=90    # seconds the tunnel stays down in the nightly refresh
+NIGHTLY_REFRESH=yes
+WEEKLY_TEST=yes
+[ -r /etc/wgswap.conf ] && . /etc/wgswap.conf
+
+WG_DIR=/etc/wireguard
+BACKUPS=/var/lib/wgswap/confs
+TESTS=/var/lib/wgswap/tests     # last result for each tunnel: "<ok|fail> <time>"
+LOG=/var/log/wgswap.log
+LOCK=/run/wgswap.lock
+OFF=/run/wgswap.off          # present when you've turned the VPN off (cleared by a reboot)
+TRIES=/run/wgswap.tries      # "<failed attempts> <time of last>"
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; echo "$*"; return 0; }
+die() { echo "$*" >&2; exit 1; }
+
+lock() {  # lock <seconds to wait>
+    exec 9>"$LOCK"
+    flock -w "$1" 9
+}
+
+known()   { [[ " $INTERFACES " == *" $1 "* ]]; }
+up_list() { local i; for i in $(wg show interfaces 2>/dev/null); do known "$i" && echo "$i"; done; return 0; }
+boot_if() { local i; for i in $INTERFACES; do systemctl is-enabled "wg-quick@$i" &>/dev/null && { echo "$i"; return; }; done; }
+endpoint() { sed -nE 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*(.*):[0-9]+[[:space:]]*$/\1/Ip' "$WG_DIR/$1.conf" | head -n1; }
+
+# ---- firewall rules -------------------------------------------------------
+rule() {  # rule <-A|-C|-D> <iface> <1|2|3>
+    case $3 in
+        1) iptables -w "$1" FORWARD -s "$SUBNET" -o "$2" -j ACCEPT ;;
+        2) iptables -w "$1" FORWARD -d "$SUBNET" -i "$2" -o "$LAN_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT ;;
+        3) iptables -w -t nat "$1" POSTROUTING -s "$SUBNET" -o "$2" -j MASQUERADE ;;
+    esac
+}
+rules_ok()   { local n; for n in 1 2 3; do rule -C "$1" $n &>/dev/null || return 1; done; }
+rules_up()   { local n; for n in 1 2 3; do rule -C "$1" $n &>/dev/null || rule -A "$1" $n || return 1; done; }
+rules_down() { local n; for n in 1 2 3; do while rule -D "$1" $n 2>/dev/null; do :; done; done; return 0; }
+
+# ---- tunnels --------------------------------------------------------------
+tunnel_down() { wg-quick down "$1" >>"$LOG" 2>&1 9>&-; rules_down "$1"; }
+tunnel_up()   { wg-quick up "$1" >>"$LOG" 2>&1 9>&- && rules_up "$1"; }
+
+healthy() {  # healthy <iface> [rounds]
+    local n t
+    for ((n = 0; n < ${2:-2}; n++)); do
+        for t in $PING_TARGETS; do ping -I "$1" -c 1 -W 2 "$t" &>/dev/null && return 0; done
+        sleep 1
+    done
+    return 1
+}
+
+record() {  # record <iface> <ok|fail>
+    mkdir -p "$TESTS" && echo "$2 $(date +%s)" > "$TESTS/$1"
+}
+
+WHY=""
+start_checked() {  # bring a tunnel up and prove traffic flows; says why not in WHY
+    if ! tunnel_up "$1"; then
+        WHY="it wouldn't start. 'wgswap log' has the details"
+    elif ! healthy "$1" 6; then
+        WHY="the server isn't answering. It may be down, or the key may have been deleted at your VPN provider"
+    else
+        record "$1" ok
+        return 0
+    fi
+    record "$1" fail
+    tunnel_down "$1"
+    return 1
+}
+
+set_boot() {
+    local i
+    for i in $INTERFACES; do
+        if [ "$i" = "$1" ]; then systemctl enable "wg-quick@$i" &>/dev/null
+        else systemctl disable "wg-quick@$i" &>/dev/null; fi
+    done
+}
+
+switch_to() {  # leaves the old tunnel running if the new one is no good
+    local new=$1 old i
+    old=$(up_list | head -n1)
+    for i in $(up_list); do tunnel_down "$i"; done
+    if start_checked "$new"; then
+        set_boot "$new"; rm -f "$TRIES"
+        log "Now using $new"
+        return 0
+    fi
+    log "$new doesn't work: $WHY"
+    if [ -n "$old" ] && [ "$old" != "$new" ]; then
+        log "Going back to $old"
+        tunnel_up "$old" || log "ERROR: $old would not come back up"
+    fi
+    return 1
+}
+
+failover() {  # try every tunnel except <iface>
+    local i
+    for i in $INTERFACES; do
+        [ "$i" = "$1" ] && continue
+        log "Trying $i"
+        switch_to "$i" && return 0
+    done
+    return 1
+}
+
+# ---- commands -------------------------------------------------------------
+cmd_check() {
+    lock 0 || exit 0                 # something else is already working on it
+    [ -e "$OFF" ] && exit 0
+    [ -n "$INTERFACES" ] || exit 0
+    local -a ups; mapfile -t ups < <(up_list)
+    local cur=${ups[0]:-} boot i n=0 last=0 wait
+    boot=$(boot_if)
+
+    if [ ${#ups[@]} -gt 1 ]; then
+        for i in "${ups[@]}"; do [ "$i" = "$boot" ] && cur=$i; done
+        log "More than one tunnel up (${ups[*]}), keeping $cur"
+        # taking one down can disturb the other's routing, so restart the keeper
+        for i in "${ups[@]}"; do tunnel_down "$i"; done
+        tunnel_up "$cur"
+    elif [ -z "$cur" ]; then
+        [ "$(cut -d. -f1 /proc/uptime)" -lt 120 ] && exit 0      # still booting
+        cur=${boot:-${INTERFACES%% *}}
+        log "No tunnel up, starting $cur"
+        tunnel_up "$cur"
+    fi
+
+    if ! rules_ok "$cur"; then
+        log "Firewall rules were missing, putting them back"
+        rules_up "$cur"
+    fi
+
+    if healthy "$cur" 3; then rm -f "$TRIES"; exit 0; fi
+
+    [ -r "$TRIES" ] && read -r n last < "$TRIES"
+    wait=$(( n == 0 ? 0 : COOLDOWN * (1 << (n > 4 ? 4 : n - 1)) ))
+    [ "$wait" -gt 3600 ] && wait=3600
+    [ $(( $(date +%s) - last )) -lt "$wait" ] && exit 0
+    log "$cur is not passing traffic"
+    record "$cur" fail
+    failover "$cur" && exit 0
+    echo "$((n + 1)) $(date +%s)" > "$TRIES"
+    log "No working tunnel, will keep trying"
+    exit 1
+}
+
+cmd_refresh() {
+    [ "${1:-}" = "--scheduled" ] && [ "$NIGHTLY_REFRESH" != yes ] && exit 0
+    lock 180 || die "Busy, try again in a minute"
+    [ -e "$OFF" ] && exit 0
+    local cur; cur=$(up_list | head -n1)
+    [ -n "$cur" ] || { log "Refresh: no tunnel up, leaving it to the check"; exit 1; }
+    log "Refreshing $cur (down for ${REFRESH_PAUSE}s)"
+    tunnel_down "$cur"
+    sleep "$REFRESH_PAUSE"
+    if start_checked "$cur"; then log "$cur back up"; exit 0; fi
+    log "$cur did not come back after the refresh: $WHY"
+    failover "$cur" && exit 0
+    tunnel_up "$cur"; exit 1
+}
+
+cmd_switch() {
+    lock 180 || die "Busy, try again in a minute"
+    local cur new=${1:-} i
+    cur=$(up_list | head -n1)
+    if [ -z "$new" ]; then
+        for i in $INTERFACES; do [ "$i" != "$cur" ] && { new=$i; break; }; done
+    fi
+    if [[ "$new" =~ ^[1-9]$ ]]; then new=$(echo "$INTERFACES" | cut -d' ' -f"$new"); fi
+    known "$new" || die "Unknown tunnel '$new'. Choose from: $INTERFACES"
+    [ -f "/etc/wireguard/$new.conf" ] || die "Missing /etc/wireguard/$new.conf"
+    rm -f "$OFF"
+    log "Switching ${cur:-(nothing up)} -> $new"
+    switch_to "$new"
+}
+
+cmd_off() {
+    lock 180 || die "Busy, try again in a minute"
+    local i
+    touch "$OFF"
+    for i in $(up_list); do tunnel_down "$i"; done
+    log "VPN off until 'wgswap on' or a reboot"
+}
+
+cmd_on() {
+    lock 180 || die "Busy, try again in a minute"
+    rm -f "$OFF"
+    local cur; cur=$(up_list | head -n1)
+    [ -n "$cur" ] && { echo "$cur is already up"; return 0; }
+    cur=$(boot_if); cur=${cur:-${INTERFACES%% *}}
+    switch_to "$cur" || failover "$cur"
+}
+
+cmd_status() {
+    local ups cur boot hs="" age=-1 rules=false health=false off=false fwd=false same=false
+    ups=$(up_list | xargs); cur=${ups%% *}; boot=$(boot_if)
+    [ -e "$OFF" ] && off=true
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] && fwd=true
+    [ -z "$(for i in $INTERFACES; do endpoint "$i"; done | sort | uniq -d)" ] || same=true
+    if [ -n "$cur" ]; then
+        hs=$(wg show "$cur" latest-handshakes | awk '{print $2; exit}')
+        [ "${hs:-0}" -gt 0 ] && age=$(( $(date +%s) - hs ))
+        rules_ok "$cur" && rules=true
+        healthy "$cur" 1 && health=true
+    fi
+    if [ "${1:-}" = "--json" ]; then
+        printf '{"up":"%s","boot":"%s","off":%s,"traffic":%s,"rules":%s,"forwarding":%s,"handshake_age":%s,"shared_server":%s}\n' \
+            "$ups" "$boot" $off $health $rules $fwd "$age" $same
+        return 0
+    fi
+    yn() { [ "$1" = true ] && echo "yes" || echo "NO"; }
+    echo "Tunnel up:       ${ups:-none}$([ $off = true ] && echo ' (turned off by you)')"
+    if [ -n "$cur" ]; then
+        echo "Traffic flowing: $(yn $health)"
+        echo "Last handshake:  $([ "$age" -ge 0 ] && echo "${age}s ago" || echo never)"
+        echo "Firewall rules:  $(yn $rules)"
+    fi
+    echo "IP forwarding:   $(yn $fwd)"
+    echo "Starts at boot:  ${boot:-none}"
+    [ $same = true ] && echo "Note: more than one tunnel uses the same VPN server, so if it goes down they all do."
+    echo; echo "Recent events:"
+    grep -E '^[0-9]{4}-' "$LOG" 2>/dev/null | tail -n 8 | sed 's/^/  /'
+    return 0
+}
+
+cmd_list() {
+    local i up boot sep="" dev src act bt res at
+    up=" $(up_list | xargs) "; boot=$(boot_if)
+    [ "${1:-}" = "--json" ] && printf '['
+    for i in $INTERFACES; do
+        dev=$(sed -nE 's/^# Device: *//p' "$WG_DIR/$i.conf" 2>/dev/null | head -n1 | tr -cd '[:alnum:] ._-')
+        src=$(sed -nE 's/^# Source: *//p' "$WG_DIR/$i.conf" 2>/dev/null | head -n1 | tr -cd '[:alnum:] ._-')
+        act=false; [[ "$up" == *" $i "* ]] && act=true
+        bt=false; [ "$i" = "$boot" ] && bt=true
+        res="" at=0
+        [ -r "$TESTS/$i" ] && read -r res at < "$TESTS/$i"
+        [[ "$res" =~ ^(ok|fail)$ && "$at" =~ ^[0-9]+$ ]] || { res="" at=0; }
+        if [ "${1:-}" = "--json" ]; then
+            printf '%s{"name":"%s","server":"%s","device":"%s","source":"%s","up":%s,"boot":%s,"test":"%s","test_at":%s}' \
+                "$sep" "$i" "$(endpoint "$i" | tr -cd '[:alnum:].:_-')" "$dev" "$src" $act $bt "$res" "$at"
+            sep=,
+        else
+            printf '%-16s %-18s %-20s %-7s %s\n' "$i" "$(endpoint "$i")" "$dev" "$([ $act = true ] && echo "in use")" \
+                "$(case $res in ok) echo "worked $(date -d "@$at" '+%-d %b %H:%M')" ;; fail) echo "FAILED $(date -d "@$at" '+%-d %b %H:%M')" ;; *) echo "not tested" ;; esac)"
+        fi
+    done
+    [ "${1:-}" = "--json" ] && printf ']\n'
+    return 0
+}
+
+cmd_where() {
+    local cur; cur=$(up_list | head -n1)
+    [ -n "$cur" ] || die "No tunnel up"
+    curl -fsS -m 8 --interface "$cur" https://am.i.mullvad.net/json
+}
+
+# ---- importing confs ------------------------------------------------------
+# Nothing from an uploaded file is copied through as is. Known values are read,
+# checked, and a fresh conf is written from them, so an upload can't smuggle in
+# commands (WireGuard confs can hold PostUp lines, which run as root).
+read_conf() {
+    local line sec="" k v a n_if=0 n_peer=0 key='^[A-Za-z0-9+/]{43}=$'
+    local end='^[A-Za-z0-9][A-Za-z0-9.-]{0,250}:[0-9]{1,5}$' dev='^#[[:space:]]*Device:[[:space:]]*([A-Za-z0-9 ._-]{1,40})$'
+    C_PRIV="" C_ADDR="" C_PUB="" C_PSK="" C_END="" C_KEEP="" C_DEV="" C_DROPPED=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line#$'\xef\xbb\xbf'}; line=${line//$'\r'/}
+        if [[ "$line" =~ $dev ]]; then C_DEV=${BASH_REMATCH[1]}; continue; fi
+        line=${line%%#*}
+        [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+        if [[ "$line" =~ ^[[:space:]]*\[([A-Za-z]+)\][[:space:]]*$ ]]; then
+            sec=${BASH_REMATCH[1],,}
+            case $sec in
+                interface) n_if=$((n_if + 1)) ;;
+                peer) n_peer=$((n_peer + 1)) ;;
+                *) die "Unexpected section [$sec] in that file" ;;
+            esac
+            continue
+        fi
+        [[ "$line" =~ ^[[:space:]]*([A-Za-z]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] || die "That doesn't look like a WireGuard conf"
+        k=${BASH_REMATCH[1],,}; v=${BASH_REMATCH[2]}
+        case "$sec.$k" in
+            interface.privatekey) [[ "$v" =~ $key ]] || die "The private key isn't valid"; C_PRIV=$v ;;
+            interface.address)
+                for a in ${v//,/ }; do
+                    [[ "$a" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] && C_ADDR="${C_ADDR:+$C_ADDR,}$a"
+                done ;;
+            interface.dns|interface.mtu|interface.listenport) ;;
+            interface.preup|interface.postup|interface.predown|interface.postdown|interface.table|interface.saveconfig|interface.fwmark)
+                C_DROPPED="${C_DROPPED:+$C_DROPPED, }$k" ;;
+            peer.publickey) [[ "$v" =~ $key ]] || die "The server's public key isn't valid"; C_PUB=$v ;;
+            peer.presharedkey) [[ "$v" =~ $key ]] || die "The preshared key isn't valid"; C_PSK=$v ;;
+            peer.endpoint) [[ "$v" =~ $end ]] || die "The server address isn't valid (it needs an IPv4 address or hostname, and a port)"; C_END=$v ;;
+            peer.allowedips) ;;
+            peer.persistentkeepalive) [[ "$v" =~ ^[0-9]{1,5}$ ]] && C_KEEP=$v ;;
+            *) die "Unexpected setting '$k' in that file" ;;
+        esac
+    done < <(head -c 16384 | tr -d '\0')
+    [ $n_if -eq 1 ] && [ $n_peer -eq 1 ] || die "Expected one [Interface] and one [Peer] section"
+    [ -n "$C_PRIV" ] || die "There's no private key in that file"
+    [ -n "$C_ADDR" ] || die "There's no IPv4 address in that file"
+    [ -n "$C_PUB" ] && [ -n "$C_END" ] || die "The server's key or address is missing"
+}
+
+write_conf() {  # write_conf <iface> <source name>
+    local tmp; tmp=$(mktemp "$WG_DIR/.wgswap.XXXXXX") || return 1
+    {
+        echo "[Interface]"
+        [ -n "$C_DEV" ] && echo "# Device: $C_DEV"
+        [ -n "$2" ] && echo "# Source: $2"
+        echo "PrivateKey = $C_PRIV"
+        echo "Address = $C_ADDR"
+        echo "MTU = $MTU"
+        echo "PostUp = /usr/local/sbin/wgswap rules up %i"
+        echo "PostDown = /usr/local/sbin/wgswap rules down %i"
+        echo
+        echo "[Peer]"
+        echo "PublicKey = $C_PUB"
+        [ -n "$C_PSK" ] && echo "PresharedKey = $C_PSK"
+        echo "AllowedIPs = 0.0.0.0/0"
+        echo "Endpoint = $C_END"
+        [ -n "$C_KEEP" ] && echo "PersistentKeepalive = $C_KEEP"
+        true
+    } > "$tmp"
+    chown root:root "$tmp"; chmod 600 "$tmp"
+    mv -f "$tmp" "$WG_DIR/$1.conf"
+}
+
+save_backup() {  # prints where it went
+    local b; b="$BACKUPS/$1.$(date +%Y%m%d-%H%M%S).conf"
+    install -d -m 700 "$BACKUPS"
+    install -m 600 "$WG_DIR/$1.conf" "$b"
+    echo "$b"
+}
+
+set_interfaces() {
+    INTERFACES=$1
+    sed -i "s/^INTERFACES=.*/INTERFACES=\"$1\"/" /etc/wgswap.conf
+}
+
+cmd_import() {
+    local name="" src="" test=1 old="" before=$INTERFACES cur ok=1 i was=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --no-test) test=0 ;;
+            --source=*) src=$(printf %s "${1#--source=}" | tr -cd '[:alnum:] ._-' | cut -c1-40); src=${src%.conf} ;;
+            -*) die "Unknown option $1" ;;
+            *) name=$1 ;;
+        esac
+        shift
+    done
+    [[ "$name" =~ ^[a-z][a-z0-9-]{0,14}$ ]] || die "Tunnel names are up to 15 lowercase letters, numbers and dashes, starting with a letter"
+    if ! known "$name"; then
+        [ ! -e "/sys/class/net/$name" ] || die "'$name' is already the name of a network interface"
+        [ ! -e "$WG_DIR/$name.conf" ] || die "$name.conf already exists but isn't managed here"
+    fi
+    read_conf
+    lock 180 || die "Busy, try again in a minute"
+
+    cur=$(up_list | head -n1)
+    if known "$name"; then
+        log "Replacing $name"
+        [ -f "$WG_DIR/$name.conf" ] && old=$(save_backup "$name")
+    else
+        log "Adding $name"
+        set_interfaces "${INTERFACES:+$INTERFACES }$name"
+    fi
+    [ -n "$C_DROPPED" ] && log "Left out settings that aren't allowed: $C_DROPPED"
+
+    [ -r "$TESTS/$name" ] && was=$(cat "$TESTS/$name")       # belongs to the old conf
+    rm -f "${TESTS:?}/${name:?}"
+    if [ "$cur" = "$name" ] || [ $test = 1 ]; then
+        [ -n "$cur" ] && tunnel_down "$cur"
+        write_conf "$name" "$src" || ok=0
+        [ $ok = 1 ] && { start_checked "$name" || ok=0; }
+        if [ $ok = 0 ]; then
+            if [ -n "$old" ]; then install -m 600 "$old" "$WG_DIR/$name.conf"
+            else rm -f "${WG_DIR:?}/${name:?}.conf"; set_interfaces "$before"; fi
+        elif [ -z "$cur" ] && [ ! -e "$OFF" ]; then
+            set_boot "$name"                 # nothing else was running, so stay on this one
+        elif [ "$cur" != "$name" ]; then
+            tunnel_down "$name"
+        fi
+        if [ -n "$cur" ] && { [ "$cur" != "$name" ] || [ $ok = 0 ]; }; then
+            tunnel_up "$cur" || log "ERROR: $cur would not come back up"
+        fi
+        if [ $ok = 0 ]; then
+            rm -f "${TESTS:?}/${name:?}"; [ -n "$was" ] && echo "$was" > "$TESTS/$name"
+            log "Nothing was changed, as the new conf doesn't work: $WHY"
+            return 1
+        fi
+        log "$name saved and tested"
+        [ -z "$cur" ] && [ ! -e "$OFF" ] && log "Now using $name"
+    else
+        write_conf "$name" "$src" || die "Could not write the conf"
+        log "$name saved (not tested)"
+    fi
+    [ -n "$(boot_if)" ] || set_boot "$name"
+    for i in $INTERFACES; do
+        [ "$i" != "$name" ] && [ "$(endpoint "$i")" = "$(endpoint "$name")" ] && log "Note: $name uses the same server as $i"
+    done
+    return 0
+}
+
+cmd_test() {  # cmd_test <iface> | --all : try spares, then go back to where we were
+    local cur i bad=0 list=""
+    [ "${2:-}" = "--scheduled" ] && [ "$WEEKLY_TEST" != yes ] && exit 0
+    lock 180 || die "Busy, try again in a minute"
+    cur=$(up_list | head -n1)
+    if [ "${1:-}" = "--all" ]; then
+        for i in $INTERFACES; do [ "$i" != "$cur" ] && list="$list $i"; done
+        [ -n "$list" ] || die "There are no spare tunnels to test"
+    else
+        [ -n "${1:-}" ] && known "$1" || die "Unknown tunnel '${1:-}'. Choose from: $INTERFACES"
+        list=$1
+    fi
+    if [ "${list# }" = "$cur" ]; then
+        if healthy "$cur" 3; then record "$cur" ok; log "Tested $cur: working"; return 0; fi
+        record "$cur" fail; log "Tested $cur: not passing traffic"; return 1
+    fi
+    [ -n "$cur" ] && tunnel_down "$cur"
+    for i in $list; do
+        if start_checked "$i"; then
+            tunnel_down "$i"
+            log "Tested $i: working"
+        else
+            bad=1
+            log "Tested $i: failed, $WHY"
+        fi
+    done
+    if [ -n "$cur" ]; then
+        if start_checked "$cur"; then
+            log "Back on $cur"
+        else
+            log "$cur didn't come back after the test"
+            failover "$cur" || tunnel_up "$cur"
+        fi
+    fi
+    return $bad
+}
+
+cmd_remove() {
+    local name=${1:-} i keep=""
+    [ -n "$name" ] && known "$name" || die "Unknown tunnel '$name'"
+    lock 180 || die "Busy, try again in a minute"
+    [[ " $(up_list | xargs) " == *" $name "* ]] && die "$name is in use. Switch to another tunnel first."
+    for i in $INTERFACES; do [ "$i" != "$name" ] && keep="${keep:+$keep }$i"; done
+    [ -n "$keep" ] || die "That's your only tunnel"
+    if [ "$(boot_if)" = "$name" ]; then set_boot "${keep%% *}"; fi
+    [ -f "$WG_DIR/$name.conf" ] && save_backup "$name" >/dev/null
+    systemctl disable "wg-quick@$name" &>/dev/null
+    rm -f "${WG_DIR:?}/${name:?}.conf" "${TESTS:?}/${name:?}"
+    set_interfaces "$keep"
+    log "Removed $name (backup kept)"
+}
+
+usage() { cat <<EOF
+wgswap status            what's up, and is it working
+wgswap switch [N|name]   change tunnel (nothing = the next one)
+wgswap off | on          turn the VPN off / back on
+wgswap refresh           take the tunnel down for a bit, then bring it back
+wgswap check             health check and failover (cron runs this)
+wgswap log               recent log
+wgswap list              your tunnels, their servers and last test
+wgswap test <N|name>     try a tunnel, then go back (--all tries every spare)
+wgswap where             where the VPN comes out
+wgswap import <name>     add or replace a tunnel, conf on stdin (--no-test to skip the test)
+wgswap remove <name>     delete a tunnel (a backup is kept)
+EOF
+}
+
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+
+case "${1:-status}" in
+    status)  cmd_status "${2:-}" ;;
+    switch)  cmd_switch "${2:-}" ;;
+    off)     cmd_off ;;
+    on)      cmd_on ;;
+    refresh) cmd_refresh "${2:-}" ;;
+    check)   cmd_check ;;
+    log)     tail -n 60 "$LOG" ;;
+    events)  grep -E '^[0-9]{4}-' "$LOG" | tail -n 40 ;;
+    list)    cmd_list "${2:-}" ;;
+    where)   cmd_where ;;
+    import)  shift; cmd_import "$@" ;;
+    remove)  cmd_remove "${2:-}" ;;
+    test)    t=${2:-}; [[ "$t" =~ ^[1-9]$ ]] && t=$(echo "$INTERFACES" | cut -d' ' -f"$t"); cmd_test "$t" "${3:-}" ;;
+    rules)   # called by wg-quick from the PostUp/PostDown lines
+        known "${3:-}" || die "usage: wgswap rules up|down <iface>"
+        case "$2" in up) rules_up "$3" ;; down) rules_down "$3" ;; *) exit 1 ;; esac ;;
+    *) usage; exit 1 ;;
+esac
