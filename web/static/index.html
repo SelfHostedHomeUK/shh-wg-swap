@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SHH WG Swap</title><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header><img src="/shield.webp" width="38" height="40" alt=""><h1>SHH <b>WG</b> Swap</h1><button id="logout" class="quiet">Sign out</button></header>
+<main>
+<section id="hero" data-state="wait">
+  <div aria-live="polite"><h2 id="state">Checking</h2><p id="detail">&nbsp;</p></div>
+  <dl id="facts"></dl>
+  <div class="actions"><button id="refresh">Refresh tunnel</button><button id="power">Turn VPN off</button></div>
+</section>
+<p id="job" role="status" hidden></p>
+<section><h2>Tunnels</h2><p id="shared" class="note" hidden></p><ul id="tunnels"></ul><p id="testall" hidden><button id="testbtn">Test all spares</button><small>Cuts the VPN for a few seconds each. It also runs by itself early every Sunday.</small></p></section>
+<section><h2>Add or replace a tunnel</h2>
+<form id="import">
+  <label for="file">Conf file from your VPN provider</label>
+  <input id="file" type="file">
+  <details><summary>Or paste it instead</summary><textarea id="conf" rows="9" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Conf text"></textarea></details>
+  <label for="slot">Use it to</label>
+  <select id="slot"></select>
+  <div id="newrow" hidden><label for="newname">Name for the new tunnel</label><input id="newname" maxlength="15" autocapitalize="off" autocomplete="off" spellcheck="false"></div>
+  <label class="check"><input id="test" type="checkbox" checked><span>Test it before keeping it <small id="testnote"></small></span></label>
+  <button class="primary">Save tunnel</button>
+  <p class="msg" id="msg" role="alert"></p>
+</form></section>
+<section><h2>Recent events</h2><ol id="events"></ol></section>
+</main><script src="/app.js"></script></body></html>
